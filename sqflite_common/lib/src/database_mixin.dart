@@ -316,6 +316,11 @@ extension SqfliteDatabaseMixinExt on SqfliteDatabase {
       // transaction v2
       if (txn?.transactionId != null) paramTransactionId: txn?.transactionId,
     };
+    // Propagate the test-only "no synchronized" escape hatch so the
+    // implementation can keep its legacy queueing behavior for it.
+    if (_mixin.doNotUseSynchronized) {
+      map[paramDoNotUseSynchronized] = true;
+    }
     return map;
   }
 
@@ -600,6 +605,36 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
     Future<T> Function(Transaction? txn) action,
   ) => txnSynchronized(txn, action);
 
+  /// Synchronization for read-only calls issued outside a transaction.
+  ///
+  /// Top-level reads are not serialized behind the exclusive lock held for
+  /// the whole duration of a running [transaction]: another page must keep
+  /// querying the same database while a page holds an open write
+  /// transaction. The backend is responsible for safe concurrent execution
+  /// (the FFI implementation interleaves read statements on the connection
+  /// and queues writes). Calls inside a transaction and the test-only
+  /// `doNotUseSynchronized` escape hatch keep the historical behavior.
+  Future<T> txnReadSynchronized<T>(
+    Transaction? txn,
+    Future<T> Function(Transaction? txn) action,
+  ) async {
+    if (txn != null || doNotUseSynchronized) {
+      txn?.checkNotClosed();
+      try {
+        return await action(txn);
+      } on SqfliteDatabaseException catch (e) {
+        if (e.transactionClosed) {
+          // We are in a transaction, let's mark it as closed
+          txn?.markClosed();
+        }
+        rethrow;
+      }
+    }
+    // Normal top-level read: do not take the exclusive raw lock that a
+    // running transaction holds until commit/rollback.
+    return action(txn);
+  }
+
   /// for sql without return values
   ///
   /// [beginTransaction] is true when beginning a transaction.
@@ -677,7 +712,7 @@ mixin SqfliteDatabaseMixin implements SqfliteDatabase {
     String sql,
     List<Object?>? arguments,
   ) {
-    return txnSynchronized(txn, (_) async {
+    return txnReadSynchronized(txn, (_) async {
       final dynamic result = await safeInvokeMethod<dynamic>(
         methodQuery,
         _txnGetSqlMethodArguments(txn, sql, arguments),

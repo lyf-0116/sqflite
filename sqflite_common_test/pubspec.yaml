@@ -23,3 +23,8 @@ dependency_overrides:
     path: ../sqflite_common
   sqflite_common_ffi:
     path: ../sqflite_common_ffi
+
+hooks:
+  user_defines:
+    sqlite3:
+      source: system

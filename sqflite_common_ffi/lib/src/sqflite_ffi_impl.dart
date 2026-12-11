@@ -22,6 +22,11 @@ const _debug = false; // devWarning(true); // false
 // ignore: avoid_print
 void _log(Object? object) => print(object);
 
+/// Wire key of the internal `doNotUseSynchronized` escape hatch propagated
+/// by sqflite_common. Kept as a literal so this package still compiles
+/// against a published sqflite_common that does not export the constant.
+const _paramDoNotUseSynchronized = 'doNotUseSynchronized';
+
 final _globalHandlerLock = Lock();
 
 /// By id
@@ -278,8 +283,18 @@ class SqfliteFfiDatabase {
   /// If a transaction is in progress and we are not in it, queue for later
   Future handleTransactionId(
     int? transactionId,
-    Future Function() handler,
-  ) async {
+    Future Function() handler, {
+    bool concurrentRead = false,
+    bool legacyQueue = false,
+  }) async {
+    // Self-heal stale bookkeeping: the client may still think a transaction
+    // is open while SQLite already left it (a failed COMMIT/ROLLBACK whose
+    // error was swallowed, a statement-level rollback from `OR ROLLBACK`...).
+    if (_currentTransactionId != null && _isAutocommit()) {
+      _currentTransactionId = null;
+      unawaited(_runQueuedHandlers());
+    }
+
     if (_currentTransactionId == null) {
       // ignore transactionId, could be null or -1 or something else if closed...
       return await handler();
@@ -317,11 +332,61 @@ class SqfliteFfiDatabase {
         }
       }
     } else {
-      // Queue for later
+      if (concurrentRead && !legacyQueue) {
+        // A query from another page on the same shared connection: run it
+        // now instead of waiting for the open transaction to finish. Every
+        // SQLite call here is synchronous and the connection is idle between
+        // calls of the transaction, so interleaving a SELECT is safe and is
+        // what keeps the UI responsive.
+        return await handler();
+      }
+
+      if (!legacyQueue) {
+        // A top-level write/batch reaching here while a transaction is
+        // recorded means the previous transaction was not terminated cleanly
+        // (its ROLLBACK/COMMIT failed). Reconcile the connection before
+        // running the call so the database does not stay wedged in
+        // "already in a transaction" state. Healthy transactions keep
+        // top-level writes serialized in the common layer lock and never
+        // reach this branch.
+        await _rollbackStaleTransaction();
+        return await handler();
+      }
+
+      // Legacy no-synchronization test mode: queue for later.
       var queuedHandler = _QueuedHandler(handler);
       _noTransactionHandlerQueue.add(queuedHandler);
       return queuedHandler.future;
     }
+  }
+
+  bool _isAutocommit() {
+    try {
+      return _ffiDb.autocommit;
+    } catch (_) {
+      // If the connection is gone, treat it as no longer in a transaction.
+      return true;
+    }
+  }
+
+  /// Roll back a transaction SQLite may still have open after the client
+  /// lost track of it, then release queued operations.
+  Future<void> _rollbackStaleTransaction() async {
+    await _handlerLock.synchronized(() {
+      if (_currentTransactionId == null) {
+        return;
+      }
+      if (!_isAutocommit()) {
+        try {
+          _ffiDb.execute('ROLLBACK');
+        } catch (_) {
+          // The transaction may already be gone or the connection closed;
+          // reset the bookkeeping either way.
+        }
+      }
+      _currentTransactionId = null;
+    });
+    unawaited(_runQueuedHandlers());
   }
 
   void _handleReadOnly() {
@@ -781,7 +846,19 @@ extension SqfliteFfiMethodCallHandler on FfiMethodCall {
     var database = getDatabaseOrThrow();
 
     var transactionId = argumentsMap[paramTransactionId] as int?;
-    return database.handleTransactionId(transactionId, () => handler(database));
+    final legacyQueue = argumentsMap[_paramDoNotUseSynchronized] == true;
+    // Only full queries (no cursor paging) are interleaved while a
+    // transaction is open; cursor pages keep their established ordering.
+    final concurrentRead =
+        !legacyQueue &&
+        method == methodQuery &&
+        argumentsMap[paramCursorPageSize] == null;
+    return database.handleTransactionId(
+      transactionId,
+      () => handler(database),
+      concurrentRead: concurrentRead,
+      legacyQueue: legacyQueue,
+    );
   }
 
   Future _wrapGlobalHandler(Future Function() handler) {
@@ -1093,6 +1170,15 @@ extension SqfliteFfiMethodCallHandler on FfiMethodCall {
       // Revert if needed
       if (enteringTransaction) {
         database._currentTransactionId = null;
+      } else if (inTransactionChange == false &&
+          database._currentTransactionId != null &&
+          database._isAutocommit()) {
+        // A failed COMMIT/ROLLBACK (or an `OR ROLLBACK` conflict) may have
+        // already ended the transaction in SQLite. Clear the bookkeeping so
+        // that later calls are not queued behind a transaction that no
+        // longer exists.
+        database._currentTransactionId = null;
+        unawaited(database._runQueuedHandlers());
       }
       rethrow;
     }

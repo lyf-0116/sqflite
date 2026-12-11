@@ -122,6 +122,15 @@ const String paramTransactionId = 'transactionId';
 /// Special transaction id to force even if a transaction is running.
 const int paramTransactionIdValueForce = -1;
 
+/// Internal flag propagated from a database that opted out of the Dart-side
+/// synchronization (`Database.internalsDoNotUseSynchronized`).
+///
+/// Implementations use it to keep the historical behavior of queueing calls
+/// that do not belong to the current transaction. Normal callers never set
+/// it, so reads from other pages are served concurrently while a transaction
+/// is open.
+const String paramDoNotUseSynchronized = 'doNotUseSynchronized';
+
 /// True when opening the database (bool)
 const String paramReadOnly = 'readOnly';
 
